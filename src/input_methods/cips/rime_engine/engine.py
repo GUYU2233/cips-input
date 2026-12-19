@@ -36,7 +36,7 @@ from .style import RimeStyle
 APP_NAME = "cips"
 DIST_NAME = "cips-input"
 DIST_CODE_NAME = "cips"
-DIST_VERSION = "0.5.0"
+DIST_VERSION = "0.6.0"
 CONFIG_FILE = "cips.yaml"
 GRAM_FILENAME = "wanxiang-lts-zh-hans.gram"
 

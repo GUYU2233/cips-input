@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CIPS_DIR = REPO_ROOT / "src" / "input_methods" / "cips"
@@ -38,8 +39,12 @@ from rime_engine.key_map import (  # noqa: E402
     XK_RETURN,
 )
 from rime_engine.style import (  # noqa: E402
+    ID_LAYOUT_HORIZONTAL,
+    ID_LAYOUT_VERTICAL,
     ID_SKIN_GEMINI_NEKO,
     ID_SKIN_NATIVE,
+    ID_TOGGLE_CLIPBOARD_TYPING,
+    ID_TOGGLE_FIXED_CANDIDATES,
     ID_TOGGLE_GRAM,
     ID_TOGGLE_LAYOUT,
 )
@@ -99,6 +104,18 @@ class UiSettingsTests(unittest.TestCase):
         self.assertEqual(cfg.candidate_layout, "horizontal")
         self.assertEqual(cfg.cand_per_row, 8)
         self.assertTrue(cfg.use_wanxiang_gram)
+        self.assertFalse(cfg.clipboard_typing_enabled)
+        self.assertFalse(cfg.fixed_candidate_window)
+        self.assertFalse(UiSettings.from_dict({"fixed_candidate_window": "true"}).fixed_candidate_window)
+
+    def test_clipboard_typing_requires_explicit_boolean_opt_in(self):
+        self.assertFalse(UiSettings.from_dict({"skin": "native"}).clipboard_typing_enabled)
+        for value in (False, None, "true", 1):
+            with self.subTest(value=value):
+                self.assertFalse(UiSettings.from_dict({
+                    "clipboard_typing_enabled": value,
+                }).clipboard_typing_enabled)
+        self.assertTrue(UiSettings.from_dict({"clipboard_typing_enabled": True}).clipboard_typing_enabled)
 
     def test_store_roundtrips_and_recovers_from_bad_json(self):
         with tempfile.TemporaryDirectory(prefix="cips-ui-settings-") as tmp:
@@ -178,6 +195,51 @@ class RuntimeDiscoveryTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "GDI+ skin renderer runs on Windows")
 class SkinnedCandidateRendererTests(unittest.TestCase):
+    def test_fixed_popup_uses_target_monitor_not_caret_and_has_no_click_targets(self):
+        from win32 import candidate_ui as ui
+
+        user32, gdi32 = Mock(), Mock()
+        user32.GetForegroundWindow.return_value = 123
+        user32.MonitorFromWindow.return_value = 7
+        gdi32.SelectObject.return_value = 42
+
+        def fill_monitor_info(monitor, out):
+            out._obj.rcWork = ui.wintypes.RECT(-1920, -40, 0, 1000)
+            return True
+
+        user32.GetMonitorInfoW.side_effect = fill_monitor_info
+        renderer, locator = Mock(), Mock()
+        renderer._gdiplus.GdipCreateFromHDC.return_value = 0
+        renderer._gdiplus.GdipDrawImageRectI.return_value = 0
+        renderer.render_bitmap.return_value = (Mock(), 200, 60, 0, [(0, 0, 0, 20, 20)])
+        manager = ui.CandidateWindowManager()
+        manager._latest = ui.CandidateRenderState(
+            visible=True, fixed_position=True, target_hwnd=123, candidates=["你好"]
+        )
+        with patch.object(ui.ctypes, "windll", new=type("APIs", (), {"user32": user32, "gdi32": gdi32})()):
+            manager._paint_and_position(99, renderer, locator)
+            user32.MonitorFromWindow.assert_called_once_with(123, ui.MONITOR_DEFAULTTONEAREST)
+            locator.locate.assert_not_called()
+            self.assertEqual(user32.SetWindowPos.call_args.args[2:4], (-1904, 924))
+            self.assertTrue(user32.SetWindowPos.call_args.args[-1] & ui.SWP_NOACTIVATE)
+            self.assertEqual(manager._hit_rects, [])
+
+            user32.SetWindowPos.reset_mock()
+            user32.GetForegroundWindow.return_value = 456
+            manager._paint_and_position(99, renderer, locator)
+            user32.ShowWindow.assert_called_with(99, ui.SW_HIDE)
+            user32.SetWindowPos.assert_not_called()
+
+            user32.GetForegroundWindow.return_value = 123
+            user32.UpdateLayeredWindow.return_value = False
+            gdi32.DeleteDC.reset_mock()
+            user32.ReleaseDC.reset_mock()
+            with self.assertRaisesRegex(OSError, "UpdateLayeredWindow failed"):
+                manager._paint_and_position(99, renderer, locator)
+            user32.SetWindowPos.assert_not_called()
+            gdi32.DeleteDC.assert_called_once()
+            user32.ReleaseDC.assert_called_once()
+
     def test_renders_frost_round_and_gemini_neko_skins_to_png(self):
         sys.path.insert(0, str(CIPS_DIR))
         from win32.candidate_ui import CandidateRenderState, GdiplusCandidateRenderer
@@ -253,6 +315,7 @@ class ServiceRimeWiringTests(unittest.TestCase):
 
         settings_path = os.path.join(self.tmp, "settings_loading.json")
         store = UiSettingsStore(settings_path)
+        store.update(clipboard_typing_enabled=True)
 
         class Service(cips_ime.CipsTextService):
             def __init__(self, client):
@@ -286,7 +349,11 @@ class ServiceRimeWiringTests(unittest.TestCase):
             candidate_per_row = 8
             candidate_use_cursor = True
             display_tray_icon = True
-            menu = [{"text": "设置", "id": 10}]
+            menu = [
+                {"text": "候选栏配列", "id": ID_TOGGLE_LAYOUT},
+                {"text": "万象语言模型", "id": ID_TOGGLE_GRAM},
+                {"text": "", "id": 0},
+            ]
 
         class FakeReadyEngine:
             is_available = True
@@ -307,6 +374,9 @@ class ServiceRimeWiringTests(unittest.TestCase):
 
             def create_session(self, active_skin="frost_round", active_layout="horizontal"):
                 return 42, FakeStyle()
+
+            def build_style(self, sid, active_skin, active_layout):
+                return FakeStyle()
 
             def find_session(self, sid):
                 return sid == 42
@@ -349,9 +419,11 @@ class ServiceRimeWiringTests(unittest.TestCase):
             def __init__(self):
                 self.shown = []
                 self.hidden = 0
+                self.queued = True
 
             def show(self, state):
                 self.shown.append(state)
+                return self.queued
 
             def hide(self):
                 self.hidden += 1
@@ -390,6 +462,22 @@ class ServiceRimeWiringTests(unittest.TestCase):
         svc.onActivate()
         svc.keyboardOpen = True
 
+        menu = svc.onMenu("windows-mode-icon")
+        self.assertEqual([item["id"] for item in menu], [
+            ID_TOGGLE_LAYOUT, ID_TOGGLE_GRAM, ID_TOGGLE_CLIPBOARD_TYPING,
+            ID_TOGGLE_FIXED_CANDIDATES, 0,
+        ])
+        self.assertEqual(menu[0]["text"], "候选框布局(&H)")
+        self.assertEqual(menu[0]["submenu"], [
+            {"id": ID_LAYOUT_HORIZONTAL, "text": "横排", "checked": True},
+            {"id": ID_LAYOUT_VERTICAL, "text": "竖排", "checked": False},
+        ])
+        self.assertFalse(menu[-2]["checked"])
+        chord = _FakeKeyEvent(0x56, ctrl=True, alt=True)
+        self.assertFalse(svc.filterKeyDown(chord))
+        self.assertFalse(svc.filterKeyUp(chord))
+        self.assertEqual(eng.processed, [])
+
         # Default frost_round skin uses FakePopup (hides native TSF candidate list).
         ev = _FakeKeyEvent(0x4E, char_code=ord("n"))
         self.assertTrue(svc.filterKeyDown(ev))
@@ -403,7 +491,20 @@ class ServiceRimeWiringTests(unittest.TestCase):
 
         # Switch to Gemini Neko skin & vertical layout via commands.
         svc.onCommand(ID_SKIN_GEMINI_NEKO, 0)
-        svc.onCommand(ID_TOGGLE_LAYOUT, 0)
+        second = Service(Client())
+        second.handleRequest({"method": "onActivate", "isKeyboardOpen": True})
+        reply = svc.handleRequest({"method": "onCommand", "id": ID_LAYOUT_VERTICAL, "type": 0})
+        self.assertEqual(reply["customizeUI"]["candPerRow"], 1)
+        self.assertEqual(UiSettingsStore(settings_path).current.candidate_layout, "vertical")
+        self.assertEqual(eng.horizontal_opts, [False])
+        self.assertEqual([item["checked"] for item in svc.onMenu("settings")[0]["submenu"]], [False, True])
+        # An already active TSF client picks up the same setting on its next render.
+        second_reply = second.handleRequest({
+            "method": "onKeyDown", "keyCode": 0x4E, "charCode": ord("n"),
+            "repeatCount": 1, "scanCode": 0, "isExtended": False, "keyStates": [0] * 256,
+        })
+        self.assertEqual(second_reply["customizeUI"]["candPerRow"], 1)
+        self.assertEqual(eng.horizontal_opts, [False, False])
         self.assertTrue(svc.onKeyDown(ev))
         self.assertEqual(popup.shown[-1].skin, "gemini_neko")
         self.assertEqual(popup.shown[-1].layout, "vertical")
@@ -412,6 +513,36 @@ class ServiceRimeWiringTests(unittest.TestCase):
         svc.onCommand(ID_SKIN_NATIVE, 0)
         self.assertTrue(svc.onKeyDown(ev))
         self.assertEqual(svc.candidates[-1], ["你好", "拟好"])
+
+        # Fixed mode is independent of the saved skin and the clipboard script.
+        svc.onCommand(ID_TOGGLE_FIXED_CANDIDATES, 0)
+        self.assertTrue(UiSettingsStore(settings_path).current.fixed_candidate_window)
+        self.assertFalse(store.current.clipboard_typing_enabled)
+        self.assertTrue(svc.onMenu("settings")[-2]["checked"])
+        native_updates = len(svc.candidates)
+        with patch.object(cips_ime, "get_foreground_hwnd", return_value=123):
+            self.assertTrue(svc.onKeyDown(ev))
+            state = popup.shown[-1]
+            self.assertTrue(state.fixed_position)
+            self.assertEqual(state.target_hwnd, 123)
+            self.assertEqual(state.skin, "frost_round")
+            self.assertEqual(state.layout, "vertical")
+            self.assertEqual(len(svc.candidates), native_updates)
+            popup.queued = False
+            self.assertTrue(svc.onKeyDown(ev))
+            self.assertEqual(len(svc.candidates), native_updates + 1)
+        svc.onCommand(ID_TOGGLE_FIXED_CANDIDATES, 0)
+        self.assertFalse(UiSettingsStore(settings_path).current.fixed_candidate_window)
+        self.assertEqual(store.current.skin, "native")
+        custom_updates = len(popup.shown)
+        self.assertTrue(svc.onKeyDown(ev))
+        self.assertEqual(len(popup.shown), custom_updates)
+
+        reply = svc.handleRequest({"method": "onCommand", "id": ID_LAYOUT_HORIZONTAL, "type": 0})
+        self.assertEqual(reply["customizeUI"]["candPerRow"], 8)
+        self.assertEqual(UiSettingsStore(settings_path).current.candidate_layout, "horizontal")
+        self.assertEqual(eng.horizontal_opts, [False, False, True])
+        self.assertEqual([item["checked"] for item in svc.onMenu("settings")[0]["submenu"]], [True, False])
 
         # Toggle Wanxiang gram off.
         svc.onCommand(ID_TOGGLE_GRAM, 0)

@@ -11,8 +11,8 @@ Two capabilities live together in one TSF text service:
 
 2. **Clipboard keystroke injection (``Ctrl+Alt+V/1/2/3/Z``)**
    Synthesises real ``SendInput`` (``KEYEVENTF_UNICODE``) keystrokes for
-   paste-hostile inputs.  Hotkeys are claimed via TSF preserved keys and
-   ``filterKeyDown`` ahead of Rime so clipboard injection works at any time.
+   paste-hostile inputs.  When enabled, hotkeys are claimed via TSF preserved keys and
+   ``filterKeyDown`` ahead of Rime.
    Because preserved-key callbacks own no TSF edit session, injection runs on a
    background worker thread and diagnostics go to ``cips.log``.
 """
@@ -24,6 +24,7 @@ import os
 import random
 import threading
 import time
+from weakref import WeakSet
 
 # PIME puts its own ``python`` directory on sys.path, so the framework module
 # is imported as a top-level module, not as part of this package.
@@ -57,6 +58,8 @@ from .rime_engine.style import (
     ID_FULL_SHAPE,
     ID_GRAM_STATUS,
     ID_LOG_DIR,
+    ID_LAYOUT_HORIZONTAL,
+    ID_LAYOUT_VERTICAL,
     ID_MODE_ICON,
     ID_OPTION,
     ID_PROFILES_FILE,
@@ -67,6 +70,8 @@ from .rime_engine.style import (
     ID_SKIN_NATIVE,
     ID_SYNC,
     ID_SYNC_DIR,
+    ID_TOGGLE_CLIPBOARD_TYPING,
+    ID_TOGGLE_FIXED_CANDIDATES,
     ID_TOGGLE_GRAM,
     ID_TOGGLE_LAYOUT,
     ID_URI,
@@ -153,6 +158,7 @@ _ENGINE_LOCK = threading.RLock()
 _SHARED_RIME_ENGINE = None
 _SHARED_UI_SETTINGS = None
 _SHARED_CANDIDATE_UI = None
+_CLIPBOARD_SERVICES = WeakSet()
 
 
 def _log(message):
@@ -250,6 +256,7 @@ class CipsTextService(TextService):
         self._candidate_ui = _get_candidate_ui() if candidate_ui is None else candidate_ui
         self._rime_session_id = 0
         self._rime_style = None
+        self._applied_candidate_layout = None
         self._rime_select_keys = ""
         self._buttons_added = False
         self._cips_claimed_down = False
@@ -268,6 +275,7 @@ class CipsTextService(TextService):
         self._modifier_events = 0
         self._last_hotkey = (None, 0.0)
 
+        _CLIPBOARD_SERVICES.add(self)
         _log("service created")
 
     # ------------------------------------------------------------------
@@ -290,14 +298,7 @@ class CipsTextService(TextService):
         if getattr(self.client, "isWindows8Above", False):
             self.setKeyboardOpen(True)
 
-        if not self._preserved_requested:
-            for key_code, (guid, _action) in _PRESERVED_KEYS.items():
-                self.addPreservedKey(key_code, _HOTKEY_MODIFIERS, guid)
-            self._preserved_requested = True
-            _log(
-                "preserved keys requested: %d (once per host process)"
-                % len(_PRESERVED_KEYS)
-            )
+        self._reload_clipboard_settings()
 
         # Kick off librime startup in the background without blocking onActivate.
         state = self._rime_engine.ensure_started()
@@ -332,12 +333,43 @@ class CipsTextService(TextService):
             self._destroy_rime_session()
 
     def checkConfigChange(self):
-        """Poll profiles.json, throttled."""
+        """Poll configuration at most once per interval."""
         now = time.monotonic()
-        if now - self._last_config_check < _CONFIG_CHECK_INTERVAL:
+        if now - self._last_config_check >= _CONFIG_CHECK_INTERVAL:
+            self._last_config_check = now
+            self._reload_profiles()
+            self._reload_clipboard_settings()
+
+    def _reload_clipboard_settings(self):
+        was_enabled = self._ui_settings.current.clipboard_typing_enabled
+        cfg = self._ui_settings.reload()
+        if was_enabled and not cfg.clipboard_typing_enabled:
+            self._stop_clipboard_typing()
+        return cfg
+
+    def _stop_clipboard_typing(self):
+        # Other PIME clients share this store. Stop their workers immediately,
+        # but send each client's TSF updates only in its own next RPC reply.
+        for service in _CLIPBOARD_SERVICES:
+            if service._ui_settings is self._ui_settings:
+                service._cancel_typing()
+                service._last_payload = None
+                service._last_hotkey = (None, 0.0)
+
+    def _sync_clipboard_hotkeys(self, reply):
+        enabled = self.isActivated and self._ui_settings.current.clipboard_typing_enabled
+        if enabled == self._preserved_requested:
             return
-        self._last_config_check = now
-        self._reload_profiles()
+        if enabled:
+            reply["addPreservedKey"] = [
+                {"keyCode": key_code, "modifiers": _HOTKEY_MODIFIERS, "guid": guid.lower()}
+                for key_code, (guid, _action) in _PRESERVED_KEYS.items()
+            ]
+            _log("preserved keys requested: %d" % len(_PRESERVED_KEYS))
+        else:
+            reply["removePreservedKey"] = [guid.lower() for guid in _PRESERVED_ACTIONS]
+            _log("preserved keys removal requested: %d" % len(_PRESERVED_KEYS))
+        self._preserved_requested = enabled
 
     # ------------------------------------------------------------------
     # key handling
@@ -348,7 +380,12 @@ class CipsTextService(TextService):
         if isinstance(method, str) and method not in self._seen_methods:
             self._seen_methods.add(method)
             _log("request method: %s" % method)
-        return super().handleRequest(msg)
+        reply = super().handleRequest(msg)
+        if reply["success"]:
+            # A menu command can change the setting during this request. Apply
+            # only the final state, once, in the reply for this TSF client.
+            self._sync_clipboard_hotkeys(reply)
+        return reply
 
     def filterKeyDown(self, keyEvent):
         ctrl = keyEvent.isKeyDown(VK_CONTROL)
@@ -377,6 +414,10 @@ class CipsTextService(TextService):
 
         self._cips_claimed_down = False
         self._rime_loading_claimed = False
+
+        # Leave disabled clipboard shortcuts to the application, not Rime.
+        if ctrl and alt and keyEvent.keyCode in _HOTKEYS:
+            return False
 
         # 2. If keyboard compartment is closed or Rime is unavailable, stay transparent.
         if not self.keyboardOpen or not self._rime_engine.is_available:
@@ -430,7 +471,7 @@ class CipsTextService(TextService):
     def filterKeyUp(self, keyEvent):
         if not self.keyboardOpen or not self._rime_engine.is_ready:
             return False
-        if self._hotkey_action(keyEvent) is not None:
+        if self._clipboard_chord(keyEvent) is not None:
             return False
         if self._last_key_up_code == keyEvent.keyCode:
             self._last_key_up_code = None
@@ -461,13 +502,19 @@ class CipsTextService(TextService):
     def onPreservedKey(self, guid):
         """Framework-level hotkey notification (has no edit session)."""
         action = _PRESERVED_ACTIONS.get(guid.lower()) if isinstance(guid, str) else None
-        _log("preserved key %s -> %s" % (guid, action))
-        if action is None:
+        if action is None or not self._ui_settings.current.clipboard_typing_enabled:
             return False
+        _log("preserved key %s -> %s" % (guid, action))
         self._dispatch(action)
         return True
 
     def _hotkey_action(self, keyEvent):
+        if not self._ui_settings.current.clipboard_typing_enabled:
+            return None
+        return self._clipboard_chord(keyEvent)
+
+    @staticmethod
+    def _clipboard_chord(keyEvent):
         if not keyEvent.isKeyDown(VK_CONTROL) or not keyEvent.isKeyDown(VK_MENU):
             return None
         return _HOTKEYS.get(keyEvent.keyCode)
@@ -494,7 +541,7 @@ class CipsTextService(TextService):
             return False
         if self._rime_session_id and self._rime_engine.find_session(self._rime_session_id):
             return True
-        ui_cfg = self._ui_settings.reload()
+        ui_cfg = self._reload_clipboard_settings()
         sid, style = self._rime_engine.create_session(
             active_skin=ui_cfg.skin,
             active_layout=ui_cfg.candidate_layout,
@@ -509,7 +556,18 @@ class CipsTextService(TextService):
             candPerRow=ui_cfg.cand_per_row,
             candUseCursor=style.candidate_use_cursor,
         )
+        self._applied_candidate_layout = ui_cfg.candidate_layout
         return True
+
+    def _apply_candidate_layout(self, cfg):
+        if self._applied_candidate_layout == cfg.candidate_layout:
+            return
+        self.customizeUI(candPerRow=cfg.cand_per_row)
+        if self._rime_session_id:
+            self._rime_engine.set_option(
+                self._rime_session_id, b"_horizontal", cfg.candidate_layout == "horizontal"
+            )
+        self._applied_candidate_layout = cfg.candidate_layout
 
     def _hide_candidate_ui(self):
         if self._candidate_ui:
@@ -572,24 +630,31 @@ class CipsTextService(TextService):
         self.setCompositionCursor(out["cursor"])
 
         if out["show_candidates"] and out["candidates"]:
-            ui_cfg = self._ui_settings.reload()
+            ui_cfg = self._reload_clipboard_settings()
+            # Another TSF client may have changed the shared layout setting.
+            self._apply_candidate_layout(ui_cfg)
             shown_skinned = False
-            if ui_cfg.skin != "native" and self._candidate_ui and CandidateRenderState is not None:
+            # Fixed mode is a standalone-window test, even if the saved skin
+            # uses PIME's native TSF candidate path.
+            fixed = ui_cfg.fixed_candidate_window
+            if (fixed or ui_cfg.skin != "native") and self._candidate_ui and CandidateRenderState is not None:
                 res = self._candidate_ui.show(
                     CandidateRenderState(
                         preedit=out["preedit"],
                         candidates=out["candidates"],
                         cursor_idx=out["candidate_cursor"],
                         select_keys=sel_keys or self._rime_select_keys or "12345678",
-                        skin=ui_cfg.skin,
+                        skin=ui_cfg.skin if ui_cfg.skin != "native" else "frost_round",
                         layout=ui_cfg.candidate_layout,
+                        fixed_position=fixed,
+                        target_hwnd=get_foreground_hwnd() if fixed else 0,
                         font_name=ui_cfg.font_name,
                         font_point=ui_cfg.font_point,
                         gram_enabled=getattr(self._rime_engine, "gram_enabled", False),
                         visible=True,
                     )
                 )
-                shown_skinned = res is not False
+                shown_skinned = res is True  # queued, not a visibility guarantee
             if shown_skinned:
                 self.setShowCandidates(False)
             else:
@@ -691,20 +756,93 @@ class CipsTextService(TextService):
         self._update_lang_status()
 
     def onMenu(self, buttonId):
-        if buttonId in ("settings", "windows-mode-icon"):
-            if self._ensure_rime_session():
-                ui_cfg = self._ui_settings.reload()
-                style = self._rime_engine.build_style(
-                    self._rime_session_id,
-                    active_skin=ui_cfg.skin,
-                    active_layout=ui_cfg.candidate_layout,
+        if buttonId not in ("settings", "windows-mode-icon"):
+            return None
+        ui_cfg = self._reload_clipboard_settings()
+        enabled = ui_cfg.clipboard_typing_enabled
+        clipboard_item = {
+            "id": ID_TOGGLE_CLIPBOARD_TYPING,
+            "text": "逐字粘贴脚本(&P)（%s）" % ("开" if enabled else "关"),
+            "checked": enabled,
+        }
+        # This preference belongs to CIPS, not the deployed Rime menu config.
+        menu = []
+        if self._ensure_rime_session():
+            style = self._rime_engine.build_style(
+                self._rime_session_id,
+                active_skin=ui_cfg.skin,
+                active_layout=ui_cfg.candidate_layout,
+            )
+            if style is not None:
+                self._rime_style = style
+                menu = list(style.menu)
+        # Replace the legacy toggle in deployed Rime configs, or insert the
+        # preference directly when the engine/menu config is not ready yet.
+        layout_item = {
+            "id": ID_TOGGLE_LAYOUT,
+            "text": "候选框布局(&H)",
+            "submenu": [
+                {"id": command_id, "text": label, "checked": ui_cfg.candidate_layout == layout}
+                for command_id, label, layout in (
+                    (ID_LAYOUT_HORIZONTAL, "横排", "horizontal"),
+                    (ID_LAYOUT_VERTICAL, "竖排", "vertical"),
                 )
-                if style is not None:
-                    self._rime_style = style
-                    return style.menu
-        return None
+            ],
+        }
+        for i, item in enumerate(menu):
+            if item.get("id") == ID_TOGGLE_LAYOUT:
+                menu[i] = layout_item
+                break
+        else:
+            index = next((i for i, item in enumerate(menu) if item.get("id") == ID_TOGGLE_GRAM), len(menu))
+            menu.insert(index, layout_item)
+
+        after = (ID_TOGGLE_LAYOUT, ID_TOGGLE_GRAM)
+        index = max(
+            (i + 1 for i, item in enumerate(menu) if item.get("id") in after),
+            default=len(menu),
+        )
+        menu.insert(index, clipboard_item)
+        menu.insert(index + 1, {
+            "id": ID_TOGGLE_FIXED_CANDIDATES,
+            "text": "固定候选窗(&F)（%s）" % ("开" if ui_cfg.fixed_candidate_window else "关"),
+            "checked": ui_cfg.fixed_candidate_window,
+        })
+        return menu
 
     def onCommand(self, commandId, commandType):
+        if commandId == ID_TOGGLE_CLIPBOARD_TYPING:
+            enabled = not self._reload_clipboard_settings().clipboard_typing_enabled
+            try:
+                self._ui_settings.update(clipboard_typing_enabled=enabled)
+            except OSError as exc:
+                _log("cannot save clipboard typing setting: %s" % exc)
+                return
+            if not enabled:
+                self._stop_clipboard_typing()
+            return
+        if commandId == ID_TOGGLE_FIXED_CANDIDATES:
+            enabled = not self._reload_clipboard_settings().fixed_candidate_window
+            try:
+                self._ui_settings.update(fixed_candidate_window=enabled)
+            except OSError as exc:
+                _log("cannot save fixed candidate window setting: %s" % exc)
+                return
+            self._hide_candidate_ui()
+            return
+        if commandId in (ID_TOGGLE_LAYOUT, ID_LAYOUT_HORIZONTAL, ID_LAYOUT_VERTICAL):
+            current = self._reload_clipboard_settings().candidate_layout
+            if commandId == ID_TOGGLE_LAYOUT:  # Legacy menu command.
+                layout = "vertical" if current == "horizontal" else "horizontal"
+            else:
+                layout = "horizontal" if commandId == ID_LAYOUT_HORIZONTAL else "vertical"
+            try:
+                cfg = self._ui_settings.update(candidate_layout=layout) if layout != current else self._ui_settings.current
+            except OSError as exc:
+                _log("cannot save candidate layout setting: %s" % exc)
+                return
+            self._apply_candidate_layout(cfg)
+            return
         if self._rime_style is None and not self._ensure_rime_session():
             return
         style = self._rime_style
@@ -756,17 +894,6 @@ class CipsTextService(TextService):
             else:
                 self._ui_settings.update(use_wanxiang_gram=False)
                 _log("cannot enable Wanxiang gram: wanxiang-lts-zh-hans.gram not installed")
-        elif commandId == ID_TOGGLE_LAYOUT:
-            cur = self._ui_settings.current.candidate_layout
-            new_layout = "vertical" if cur == "horizontal" else "horizontal"
-            cfg = self._ui_settings.update(candidate_layout=new_layout)
-            self.customizeUI(candPerRow=cfg.cand_per_row)
-            if self._rime_session_id:
-                self._rime_engine.set_option(
-                    self._rime_session_id,
-                    b"_horizontal",
-                    new_layout == "horizontal",
-                )
         elif commandId in (ID_SKIN_FROST_ROUND, ID_SKIN_GEMINI_NEKO, ID_SKIN_NATIVE):
             skin_map = {
                 ID_SKIN_FROST_ROUND: "frost_round",
@@ -793,6 +920,8 @@ class CipsTextService(TextService):
     # ------------------------------------------------------------------
 
     def _dispatch(self, action):
+        if not self._ui_settings.current.clipboard_typing_enabled:
+            return
         # One physical chord can reach us through both filterKeyDown and
         # onPreservedKey; only the first one may fire.
         now = time.monotonic()

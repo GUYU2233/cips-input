@@ -1,8 +1,7 @@
-"""Persistent user UI and model-toggle settings for cips-input.
+"""Persistent user preferences for cips-input.
 
-Stored in ``%APPDATA%\\cips-input\\settings.json`` so toggling skins, candidate
-layout, or whether to load the Wanxiang N-gram model never requires admin
-permissions and survives module upgrades.
+Stored in ``%APPDATA%\\cips-input\\settings.json`` so UI and feature preferences
+can be changed without admin permissions and survive module upgrades.
 """
 
 from __future__ import annotations
@@ -27,13 +26,15 @@ def default_settings_path() -> str:
 
 @dataclass(frozen=True)
 class UiSettings:
-    """Validated UI & runtime model preferences."""
+    """Validated UI and feature preferences."""
 
     skin: str = DEFAULT_SKIN
     candidate_layout: str = DEFAULT_LAYOUT
     use_wanxiang_gram: bool = True
     font_name: str = DEFAULT_FONT_NAME
     font_point: int = DEFAULT_FONT_POINT
+    clipboard_typing_enabled: bool = False
+    fixed_candidate_window: bool = False
 
     @property
     def cand_per_row(self) -> int:
@@ -66,6 +67,8 @@ class UiSettings:
             use_wanxiang_gram=use_gram,
             font_name=font_name.strip(),
             font_point=font_point,
+            clipboard_typing_enabled=raw.get("clipboard_typing_enabled") is True,
+            fixed_candidate_window=raw.get("fixed_candidate_window") is True,
         )
 
     def to_dict(self) -> dict:
@@ -75,6 +78,8 @@ class UiSettings:
             "use_wanxiang_gram": self.use_wanxiang_gram,
             "font_name": self.font_name,
             "font_point": self.font_point,
+            "clipboard_typing_enabled": self.clipboard_typing_enabled,
+            "fixed_candidate_window": self.fixed_candidate_window,
         }
 
 
@@ -114,8 +119,8 @@ class UiSettingsStore:
         merged = self._settings.to_dict()
         merged.update(changes)
         updated = UiSettings.from_dict(merged)
-        self._settings = updated
         self._save(updated)
+        self._settings = updated
         return updated
 
     def _save(self, settings: UiSettings) -> None:

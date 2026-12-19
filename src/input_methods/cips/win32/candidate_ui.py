@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import queue
 import threading
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -219,6 +218,8 @@ class CandidateRenderState:
     font_point: int = 12
     gram_enabled: bool = False
     visible: bool = False
+    fixed_position: bool = False
+    target_hwnd: int = 0
 
 
 @dataclass(frozen=True)
@@ -378,10 +379,10 @@ class CaretLocator:
                 rc = gti.rcCaret
                 if rc.right > rc.left or rc.bottom > rc.top:
                     pt = POINT(rc.left, rc.bottom)
-                    self._user32.ClientToScreen(gti.hwndCaret, ctypes.byref(pt))
-                    lh = max(16, rc.bottom - rc.top)
-                    self._last_caret_by_hwnd[fg] = (pt.x, pt.y, lh)
-                    return pt.x, pt.y, lh
+                    if self._user32.ClientToScreen(gti.hwndCaret, ctypes.byref(pt)):
+                        lh = max(16, rc.bottom - rc.top)
+                        self._last_caret_by_hwnd[fg] = (pt.x, pt.y, lh)
+                        return pt.x, pt.y, lh
 
         msaa = self._caret_from_msaa(focus_hwnd)
         if msaa is not None:
@@ -1016,7 +1017,7 @@ class CandidateWindowManager:
         self._closed = False
         self._hit_rects: list[tuple[int, int, int, int, int]] = []
         self._hover_idx = -1
-        self._last_pos: tuple[int, int] | None = None
+        self._last_pos: tuple[int, int, int] | None = None
 
     def start(self) -> None:
         with self._lock:
@@ -1033,11 +1034,13 @@ class CandidateWindowManager:
         if not self._ready.is_set():
             self._ready.wait(0.35)
         with self._lock:
-            self._latest = state
             hwnd = self._hwnd
-        if not hwnd:
-            return False
-        return bool(ctypes.windll.user32.PostMessageW(hwnd, WM_CIPS_UPDATE, 0, 0))
+            if self._closed or not hwnd:
+                return False
+            if not ctypes.windll.user32.PostMessageW(hwnd, WM_CIPS_UPDATE, 0, 0):
+                return False
+            self._latest = state
+        return True
 
     def hide(self) -> None:
         with self._lock:
@@ -1089,9 +1092,12 @@ class CandidateWindowManager:
                         self._paint_and_position(hwnd, renderer, locator)
                         return 0
                     if msg == WM_CIPS_HIDE:
-                        user32.ShowWindow(hwnd, SW_HIDE)
-                        self._hit_rects = []
-                        self._hover_idx = -1
+                        with self._lock:
+                            still_hidden = not self._latest.visible
+                        if still_hidden:
+                            user32.ShowWindow(hwnd, SW_HIDE)
+                            self._hit_rects = []
+                            self._hover_idx = -1
                         return 0
                     if msg == WM_MOUSEMOVE:
                         mx = ctypes.c_int16(lp & 0xFFFF).value
@@ -1107,7 +1113,7 @@ class CandidateWindowManager:
                         hit = self._hit_test(mx, my)
                         if hit >= 0:
                             with self._lock:
-                                keys = self._latest.select_keys
+                                keys = "" if self._latest.fixed_position else self._latest.select_keys
                             if hit < len(keys):
                                 threading.Thread(
                                     target=_send_selection_digit,
@@ -1123,6 +1129,8 @@ class CandidateWindowManager:
                         user32.PostQuitMessage(0)
                         return 0
                 except Exception as exc:
+                    self._hit_rects = []
+                    user32.ShowWindow(hwnd, SW_HIDE)
                     self._log("candidate UI wndproc error: %r" % (exc,))
                     return 0
                 return user32.DefWindowProcW(hwnd, msg, wp, lp)
@@ -1136,6 +1144,7 @@ class CandidateWindowManager:
             wc.lpszClassName = cls_name
             if not user32.RegisterClassExW(ctypes.byref(wc)):
                 self._log("candidate UI RegisterClassExW failed: err=%d" % kernel32.GetLastError())
+                return
 
             ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
             hwnd = user32.CreateWindowExW(
@@ -1154,6 +1163,7 @@ class CandidateWindowManager:
             )
             if not hwnd:
                 self._log("candidate UI CreateWindowExW failed: err=%d" % kernel32.GetLastError())
+                return
             else:
                 desk_name = "?"
                 try:
@@ -1166,11 +1176,11 @@ class CandidateWindowManager:
                     pass
                 self._log("candidate UI ready hwnd=0x%X desktop=%s" % (hwnd, desk_name))
             with self._lock:
+                if self._closed:
+                    user32.DestroyWindow(hwnd)
+                    return
                 self._hwnd = hwnd
-                pending = self._latest.visible
             self._ready.set()
-            if pending and hwnd:
-                user32.PostMessageW(hwnd, WM_CIPS_UPDATE, 0, 0)
 
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -1206,20 +1216,27 @@ class CandidateWindowManager:
             state = self._latest
             hover = self._hover_idx
 
+        self._hit_rects = []
         if not state.visible or not state.candidates:
             user32.ShowWindow(hwnd, SW_HIDE)
             return
 
-        if reuse_pos and self._last_pos is not None:
-            cx, cy, line_h = self._last_pos[0], self._last_pos[1], 20
+        if state.fixed_position:
+            if not state.target_hwnd or state.target_hwnd != user32.GetForegroundWindow():
+                user32.ShowWindow(hwnd, SW_HIDE)
+                return
+            hmon = user32.MonitorFromWindow(state.target_hwnd, MONITOR_DEFAULTTONEAREST)
+            cx = cy = line_h = 0
         else:
-            cx, cy, line_h = locator.locate()
-            self._last_pos = (cx, cy, line_h)
+            if reuse_pos and self._last_pos is not None:
+                cx, cy, line_h = self._last_pos
+            else:
+                cx, cy, line_h = locator.locate()
+            hmon = user32.MonitorFromPoint(POINT(cx, cy), MONITOR_DEFAULTTONEAREST)
+        self._last_pos = (cx, cy, line_h)
 
         dpi_scale = 1.0
         try:
-            pt = POINT(cx, cy)
-            hmon = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
             if hmon and hasattr(ctypes.windll, "shcore"):
                 dx, dy = ctypes.c_uint(), ctypes.c_uint()
                 if ctypes.windll.shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
@@ -1227,13 +1244,28 @@ class CandidateWindowManager:
         except Exception:
             dpi_scale = 1.0
 
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(mi)
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            work = mi.rcWork
+        elif state.fixed_position:
+            raise RuntimeError("fixed candidate UI: cannot resolve target monitor work area")
+        else:
+            work = wintypes.RECT(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+
         gdip_bmp, w, h, card_y, hit_rects = renderer.render_bitmap(
-            state, dpi_scale=dpi_scale, hover_index=hover
+            state, dpi_scale=dpi_scale, hover_index=hover if not state.fixed_position else -1
         )
+        screen_dc = mem_dc = dib = old_bmp = None
+        gfx = ctypes.c_void_p()
+        gdiplus = renderer._gdiplus
         try:
-            self._hit_rects = hit_rects
             screen_dc = user32.GetDC(None)
+            if not screen_dc:
+                raise RuntimeError("candidate UI GetDC failed")
             mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+            if not mem_dc:
+                raise RuntimeError("candidate UI CreateCompatibleDC failed")
 
             bmi = BITMAPINFOHEADER()
             bmi.biSize = ctypes.sizeof(bmi)
@@ -1243,62 +1275,62 @@ class CandidateWindowManager:
             bmi.biBitCount = 32
             bits = ctypes.c_void_p()
             dib = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+            if not dib:
+                raise RuntimeError("candidate UI CreateDIBSection failed")
             old_bmp = gdi32.SelectObject(mem_dc, dib)
+            if not old_bmp or old_bmp == -1:
+                raise RuntimeError("candidate UI SelectObject failed")
 
+            status = gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(gfx))
+            if status != 0:
+                raise RuntimeError(f"candidate UI GdipCreateFromHDC failed: status={status}")
+            status = gdiplus.GdipDrawImageRectI(gfx, gdip_bmp, 0, 0, w, h)
+            if status != 0:
+                raise RuntimeError(f"candidate UI GdipDrawImageRectI failed: status={status}")
+            gdiplus.GdipDeleteGraphics(gfx)
             gfx = ctypes.c_void_p()
-            renderer._gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(gfx))
-            renderer._gdiplus.GdipDrawImageRectI(gfx, gdip_bmp, 0, 0, w, h)
-            renderer._gdiplus.GdipDeleteGraphics(gfx)
 
-            # Clamp position to active monitor work area
-            mi = MONITORINFO()
-            mi.cbSize = ctypes.sizeof(mi)
-            hmon = user32.MonitorFromPoint(POINT(cx, cy), MONITOR_DEFAULTTONEAREST)
-            if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                work = mi.rcWork
+            if state.fixed_position:
+                margin = round(16 * dpi_scale)
+                pos_x = work.left + margin
+                pos_y = work.bottom - h - margin
             else:
-                work = wintypes.RECT(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
-
-            pos_x = cx - round(10 * dpi_scale)
-            pos_y = cy + round(4 * dpi_scale) - card_y
-            if pos_x + w > work.right:
-                pos_x = max(work.left, work.right - w)
-            if pos_x < work.left:
-                pos_x = work.left
-            if pos_y + h > work.bottom:
-                # Flip above the caret line
-                pos_y = max(work.top, cy - line_h - h + round(6 * dpi_scale))
-            if pos_y < work.top:
-                pos_y = work.top
+                pos_x = cx - round(10 * dpi_scale)
+                pos_y = cy + round(4 * dpi_scale) - card_y
+                if pos_y + h > work.bottom:
+                    pos_y = cy - line_h - h + round(6 * dpi_scale)
+            pos_x = max(work.left, min(pos_x, work.right - w))
+            pos_y = max(work.top, min(pos_y, work.bottom - h))
 
             pt_dst = POINT(pos_x, pos_y)
             pt_src = POINT(0, 0)
             sz = SIZE(w, h)
             blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-            user32.UpdateLayeredWindow(
-                hwnd,
-                screen_dc,
-                ctypes.byref(pt_dst),
-                ctypes.byref(sz),
-                mem_dc,
-                ctypes.byref(pt_src),
-                0,
-                ctypes.byref(blend),
-                ULW_ALPHA,
-            )
-            user32.SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                pos_x,
-                pos_y,
-                w,
-                h,
+            if state.fixed_position and state.target_hwnd != user32.GetForegroundWindow():
+                user32.ShowWindow(hwnd, SW_HIDE)
+                return
+            if not user32.UpdateLayeredWindow(
+                hwnd, screen_dc, ctypes.byref(pt_dst), ctypes.byref(sz), mem_dc,
+                ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA,
+            ):
+                raise ctypes.WinError(descr="candidate UI UpdateLayeredWindow failed")
+            if not user32.SetWindowPos(
+                hwnd, HWND_TOPMOST, pos_x, pos_y, w, h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE,
-            )
-
-            gdi32.SelectObject(mem_dc, old_bmp)
-            gdi32.DeleteObject(dib)
-            gdi32.DeleteDC(mem_dc)
-            user32.ReleaseDC(None, screen_dc)
+            ):
+                raise ctypes.WinError(descr="candidate UI SetWindowPos failed")
+            # Fixed mode is keyboard-only. No synthetic selection keys.
+            if not state.fixed_position:
+                self._hit_rects = hit_rects
         finally:
-            renderer._gdiplus.GdipDisposeImage(gdip_bmp)
+            if gfx.value:
+                gdiplus.GdipDeleteGraphics(gfx)
+            if old_bmp and old_bmp != -1:
+                gdi32.SelectObject(mem_dc, old_bmp)
+            if dib:
+                gdi32.DeleteObject(dib)
+            if mem_dc:
+                gdi32.DeleteDC(mem_dc)
+            if screen_dc:
+                user32.ReleaseDC(None, screen_dc)
+            gdiplus.GdipDisposeImage(gdip_bmp)
